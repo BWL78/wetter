@@ -872,7 +872,7 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--rain); outl
   function applyPanels() {
     var wide = WIDE();
     var hideBand = wide && lay.bandHidden, hideInfo = wide && lay.infoHidden, hideFuel = wide && lay.fuelHidden;
-    if (!wide) hideFuel = !fuelKey();
+    if (!wide) hideFuel = false;   // Handy: Dieselfenster immer zeigen (dort steht auch der Schlüssel-Knopf)
     $('.band').hidden = hideBand; $('#bandChip').hidden = !hideBand;
     $('#infoBox').hidden = hideInfo; $('#infoChip').hidden = !hideInfo;
     $('#fuelBox').hidden = hideFuel; $('#fuelChip').hidden = !(wide && hideFuel);
