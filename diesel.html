@@ -45,7 +45,10 @@ button:disabled { opacity: .6; }
 .pm sup { font-size: .62em; vertical-align: top; position: relative; top: -.05em; }
 .pm small { display: block; font: 600 10px/1.15 -apple-system, Roboto, sans-serif; margin-top: 2px; max-width: 82px; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
 .pm.best { border-color: var(--good); background: var(--good); color: #fff; font-size: 19px; }
+.pm small.hr { max-width: none; overflow: visible; margin-top: 1px; color: var(--fg); font-weight: 700; }
 .pm.best small { color: #e8f6ec; }
+.pm.best small.hr { color: #fff; }
+.pm.closed small.hr { color: #8a8f94; }
 .pm.closed { border-color: #8a8f94; color: #8a8f94; opacity: .85; }
 .me { width: 18px; height: 18px; border-radius: 50%; background: #1a73e8; border: 3px solid #fff; box-shadow: 0 0 0 2px rgba(26,115,232,.35), 0 1px 4px rgba(0,0,0,.4); }
 .leaflet-bottom.leaflet-right { margin-bottom: env(safe-area-inset-bottom); }
@@ -90,7 +93,7 @@ dialog button { box-shadow: none; }
   <form method="dialog" id="fLoc" autocomplete="off">
     <h2>Standort</h2>
     <p>GPS verwenden oder Postleitzahl bzw. Ort eingeben.</p>
-    <div class="btns" style="justify-content:flex-start;margin:0 0 10px"><button type="button" id="locGps" class="primary">GPS verwenden</button></div>
+    <div class="btns" style="justify-content:flex-start;margin:0 0 10px"><button type="button" id="locGps" class="primary">GPS verwenden</button> <button type="button" id="locKey">Schlüssel ändern</button></div>
     <input id="inLoc" type="text" placeholder="PLZ oder Ort, z. B. 66386" aria-label="PLZ oder Ort">
     <div class="err" id="errLoc"></div>
     <div class="btns"><button type="button" id="locCancel">Abbrechen</button><button type="submit" class="primary">Suchen</button></div>
@@ -102,7 +105,7 @@ dialog button { box-shadow: none; }
 (function () {
   'use strict';
   var TK = 'https://creativecommons.tankerkoenig.de/json/';
-  var K_KEY = 'dieselApp.key', K_POS = 'dieselApp.pos', K_RAD = 'dieselApp.rad';
+  var K_KEY = 'dieselApp.key', K_POS = 'dieselApp.pos', K_RAD = 'dieselApp.rad', K_TIMES = 'dieselApp.times';
   var DEFAULT_POS = { lat: 49.2765, lon: 7.1118, label: 'St. Ingbert (66386)' };
   var MIN_AGE = 5 * 60 * 1000;   // Tankerkönig bittet um höchstens eine Abfrage alle 5 Minuten
 
@@ -176,15 +179,80 @@ dialog button { box-shadow: none; }
       stations.sort(function (a, b) { return (a.ok ? 0 : 1) - (b.ok ? 0 : 1) || (a.ok ? a.price - b.price : a.dist - b.dist); });
       loadedAt = Date.now();
       toast(stations.length ? '' : 'Keine Tankstellen im Umkreis von ' + rad() + ' km gefunden.');
-      draw(); status();
+      draw(); status(); ensureTimes();
     }).catch(function (e) {
       toast('Abruf nicht möglich: ' + esc(e && e.message === 'Failed to fetch' ? 'Netz oder Server nicht erreichbar' : (e && e.message) || 'unbekannter Fehler') + '.<br><button type="button" id="retry" class="primary">Nochmal versuchen</button>', true);
       var b = $('#retry'); if (b) b.addEventListener('click', load);
     }).then(function () { busy = false; $('#btnRef').disabled = false; });
   }
 
+
+  /* ---------- Öffnungszeiten (detail.php, pro Tankstelle einmal am Tag) ---------- */
+  var TIMES_TTL = 24 * 3600 * 1000, DETAIL_MAX = 15;
+  var WD = { mo: 1, di: 2, mi: 3, do: 4, fr: 5, sa: 6, so: 0 }, WDN = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'];
+  var times = (function () { try { return JSON.parse(get(K_TIMES) || '{}') || {}; } catch (e) { return {}; } })();
+  function saveTimes() { set(K_TIMES, JSON.stringify(times)); }
+  function wdIdx(w) { w = String(w).toLowerCase().replace(/[^a-zäöü]/g, '').slice(0, 2); return (w in WD) ? WD[w] : null; }
+  function parseDays(text) {
+    var out = [], parts = String(text || '').split(/,|&|\bund\b/i);
+    parts.forEach(function (pt) {
+      var tk = pt.split(/[-–]|\bbis\b/i).map(function (x) { return x.trim(); }).filter(Boolean);
+      if (tk.length === 2) {
+        var a = wdIdx(tk[0]), b = wdIdx(tk[1]), i;
+        if (a == null || b == null) return;
+        for (i = a; ; i = (i + 1) % 7) { out.push(i); if (i === b) break; if (out.length > 14) break; }
+      } else if (tk.length === 1) { var d = wdIdx(tk[0]); if (d != null) out.push(d); }
+    });
+    return out;
+  }
+  function toMin(t) { var m = /^(\d{1,2}):(\d{2})/.exec(String(t || '')); return m ? parseInt(m[1], 10) * 60 + parseInt(m[2], 10) : null; }
+  function byDay(o) {
+    var res = [[], [], [], [], [], [], []], any = false;
+    (o || []).forEach(function (e) {
+      var a = toMin(e.start), b = toMin(e.end), days = parseDays(e.text);
+      if (a == null || b == null || !days.length) return;
+      if (b <= a) b += 1440;            // über Mitternacht, oder 00:00–00:00 = ganzer Tag
+      days.forEach(function (d) { res[d].push([a, b]); any = true; });
+    });
+    return any ? res : null;
+  }
+  function fmt(min) { var h = Math.floor(min / 60), m = min % 60; if (min === 1440) return '24:00'; return h % 24 + ':' + ('0' + m).slice(-2); }
+  function hours(s, now) {
+    var c = times[s.id]; if (!c || Date.now() - c.t > TIMES_TTL * 2) return '';
+    if (c.w && s.ok) return '24 h';
+    var bd = byDay(c.o); if (!bd) return '';
+    var wd = now.getDay(), nm = now.getHours() * 60 + now.getMinutes(), i, iv, best;
+    if (s.ok) {
+      iv = bd[wd]; for (i = 0; i < iv.length; i++) { if (nm >= iv[i][0] && nm < iv[i][1]) return 'bis ' + fmt(iv[i][1]); }
+      iv = bd[(wd + 6) % 7]; for (i = 0; i < iv.length; i++) { if (iv[i][1] > 1440 && nm < iv[i][1] - 1440) return 'bis ' + fmt(iv[i][1] - 1440); }
+      return '';
+    }
+    iv = bd[wd]; best = null;
+    for (i = 0; i < iv.length; i++) { if (iv[i][0] > nm && (best == null || iv[i][0] < best)) best = iv[i][0]; }
+    if (best != null) return 'öffnet ' + fmt(best);
+    for (i = 1; i <= 7; i++) {
+      iv = bd[(wd + i) % 7]; if (!iv.length) continue;
+      best = Math.min.apply(null, iv.map(function (x) { return x[0]; }));
+      return 'öffnet ' + (i === 1 ? 'morgen' : WDN[(wd + i) % 7]) + ' ' + fmt(best);
+    }
+    return '';
+  }
+  function ensureTimes() {
+    var need = stations.filter(function (s) { var c = times[s.id]; return !c || Date.now() - c.t > TIMES_TTL; }).slice(0, DETAIL_MAX);
+    if (!need.length) return;
+    var chain = Promise.resolve(), got = 0;
+    need.forEach(function (s, i) {
+      chain = chain.then(function () { return new Promise(function (res) { setTimeout(res, i ? 400 : 0); }); }).then(function () {
+        return fetchJson(TK + 'detail.php?id=' + encodeURIComponent(s.id) + '&apikey=' + encodeURIComponent(key()), 1);
+      }).then(function (j) {
+        if (j && j.ok && j.station) { times[s.id] = { t: Date.now(), o: j.station.openingTimes || [], w: !!j.station.wholeDay }; got++; }
+      }).catch(function () { /* ohne Zeiten weiter */ });
+    });
+    chain.then(function () { if (got) { saveTimes(); draw(false); } });
+  }
+
   /* ---------- Karte ---------- */
-  function draw() {
+  function draw(refit) {
     if (!map || !pos) return;
     layer.clearLayers();
     if (meMarker) { map.removeLayer(meMarker); }
@@ -194,12 +262,14 @@ dialog button { box-shadow: none; }
     var best = null; stations.forEach(function (s) { if (s.ok && !best) best = s; });
     stations.forEach(function (s) {
       var cls = 'pm' + (s === best ? ' best' : '') + (s.ok ? '' : ' closed');
-      var html = '<div class="' + cls + '">' + (s.ok ? pr(s.price) : '–') + '<small>' + esc(s.name) + '</small></div>';
-      var m = L.marker([s.lat, s.lng], { icon: L.divIcon({ className: '', html: html, iconSize: null, iconAnchor: [34, 22] }), keyboard: false, zIndexOffset: s === best ? 400 : (s.ok ? 100 : 0) });
+      var hr = hours(s, new Date());
+      var html = '<div class="' + cls + '">' + (s.ok ? pr(s.price) : '–') + '<small>' + esc(s.name) + '</small>' + (hr ? '<small class="hr">' + esc(hr) + '</small>' : '') + '</div>';
+      var m = L.marker([s.lat, s.lng], { icon: L.divIcon({ className: '', html: html, iconSize: null, iconAnchor: [34, 26] }), keyboard: false, zIndexOffset: s === best ? 400 : (s.ok ? 100 : 0) });
       m.on('click', function () { navigate(s); });
       m.addTo(layer);
     });
     // Platz für die Knöpfe oben lassen
+    if (refit === false) return;
     var top = ($('#ui').offsetHeight || 90) + 6;
     map.fitBounds(radCircle.getBounds(), { paddingTopLeft: [8, top], paddingBottomRight: [8, 8] });
   }
@@ -211,12 +281,14 @@ dialog button { box-shadow: none; }
 
   /* ---------- Dialoge ---------- */
   function openKey() { toast(''); $('#inKey').value = key(); $('#errKey').textContent = ''; try { $('#dlgKey').showModal(); } catch (e) { $('#dlgKey').setAttribute('open', ''); } }
+  function syncKeyBtn() { $('#btnKey').hidden = !!key(); }
   $('#btnKey').addEventListener('click', openKey);
+  $('#locKey').addEventListener('click', function () { $('#dlgLoc').close(); openKey(); });
   $('#keyCancel').addEventListener('click', function () { $('#dlgKey').close(); });
   $('#fKey').addEventListener('submit', function (ev) {
     var v = $('#inKey').value.trim();
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) { ev.preventDefault(); $('#errKey').textContent = 'Das sieht nicht nach einem Schlüssel aus (Format wie xxxxxxxx-xxxx-…).'; return; }
-    set(K_KEY, v); setTimeout(load, 50);
+    set(K_KEY, v); syncKeyBtn(); setTimeout(load, 50);
   });
 
   function openLoc() { $('#inLoc').value = ''; $('#errLoc').textContent = ''; try { $('#dlgLoc').showModal(); } catch (e) { $('#dlgLoc').setAttribute('open', ''); } }
@@ -248,6 +320,7 @@ dialog button { box-shadow: none; }
   /* ---------- Start ---------- */
   function init() {
     var r = get(K_RAD); if (r) $('#rad').value = r;
+    syncKeyBtn();
     map = L.map('map', { zoomControl: true, attributionControl: false }).setView([DEFAULT_POS.lat, DEFAULT_POS.lon], 12);
     L.control.attribution({ position: 'bottomleft', prefix: false }).addTo(map)
       .addAttribution('© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> · Preise: <a href="https://creativecommons.tankerkoenig.de">Tankerkönig</a> (CC BY 4.0)');
